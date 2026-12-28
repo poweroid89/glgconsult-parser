@@ -20,39 +20,96 @@ export async function parseOCBC() {
         defaultViewport: { width: 1920, height: 1080 },
     });
 
-    const page = await browser.newPage();
-    await page.setUserAgent( 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' );
-    await page.setExtraHTTPHeaders({
-        'Referer': 'https://www.google.com/',
-        'Accept-Language': 'en-US,en;q=0.9,uk;q=0.8',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-        'Connection': 'keep-alive',
-        'Cache-Control': 'no-cache',
-        'Upgrade-Insecure-Requests': '1',
-    });
-    await page.goto('https://www.ocbc.id/en/kurs');
-    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 5000)));
-    const html = await page.content();
-    await browser.close();
-    const dom = new JSDOM(html);
-    const document = dom.window.document;
-
-    const tableBody = document.querySelector('.on-table-kurs tbody');
-    const exchangeRates: Record<string, { buy: number; sell: number }> = {};
-
-    if (tableBody) {
-        tableBody.querySelectorAll('tr').forEach((row) => {
-            const cells = row.querySelectorAll('td');
-            const currency = cells[0]?.textContent?.trim();
-            if (currency && currency !== 'IDR') {
-                const buy  = parseNumberSafe(cells[1]?.textContent ?? '0');
-                const sell = parseNumberSafe(cells[2]?.textContent ?? '0');
-                exchangeRates[currency] = { buy, sell };
-            }
+    try {
+        const page = await browser.newPage();
+        await page.setUserAgent( 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' );
+        await page.setExtraHTTPHeaders({
+            'Referer': 'https://www.google.com/',
+            'Accept-Language': 'en-US,en;q=0.9,id;q=0.8',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
+            'Connection': 'keep-alive',
+            'Cache-Control': 'no-cache',
+            'Upgrade-Insecure-Requests': '1',
         });
-    }
+        await page.evaluateOnNewDocument(() => {
+            Object.defineProperty(navigator, 'webdriver', { get: () => false });
+        });
 
-    return { bank: "ocbc.id", rates: exchangeRates };
+        const response = await page.goto('https://www.ocbc.id/en/kurs', {
+            waitUntil: 'domcontentloaded',
+        });
+
+        await page.waitForSelector('div[x-data="widgetKursList"][data-array], .on-table-kurs tbody tr', {
+            timeout: 15000,
+        }).catch(() => null);
+
+        const html = await page.content();
+        const dom = new JSDOM(html);
+        const document = dom.window.document;
+
+        const exchangeRates: Record<string, { buy: number; sell: number }> = {};
+
+        // 1. Primary: server-rendered JSON inside widgetKursList[data-array]
+        const dataArrayAttr = document
+            .querySelector('div[x-data="widgetKursList"][data-array]')
+            ?.getAttribute('data-array');
+
+        if (dataArrayAttr) {
+            try {
+                const items = JSON.parse(dataArrayAttr) as Array<{
+                    CurrencyCode?: string;
+                    BNBuyingRate?: number;
+                    BNSellingRate?: number;
+                }>;
+                for (const item of items) {
+                    const currency = item.CurrencyCode?.trim();
+                    const buy = Number(item.BNBuyingRate);
+                    const sell = Number(item.BNSellingRate);
+                    if (
+                        currency &&
+                        currency !== 'IDR' &&
+                        Number.isFinite(buy) &&
+                        Number.isFinite(sell) &&
+                        buy > 0 &&
+                        sell > 0
+                    ) {
+                        exchangeRates[currency] = { buy, sell };
+                    }
+                }
+            } catch {
+                // Fallback to DOM table parsing below
+            }
+        }
+
+        // 2. Fallback: rendered HTML table
+        if (Object.keys(exchangeRates).length === 0) {
+            const tableBody = document.querySelector('.on-table-kurs tbody');
+            if (tableBody) {
+                tableBody.querySelectorAll('tr').forEach((row) => {
+                    const cells = row.querySelectorAll('td');
+                    const currency = cells[0]?.textContent?.trim();
+                    if (currency && currency !== 'IDR') {
+                        const buy  = parseNumberSafe(cells[1]?.textContent ?? '0');
+                        const sell = parseNumberSafe(cells[2]?.textContent ?? '0');
+                        exchangeRates[currency] = { buy, sell };
+                    }
+                });
+            }
+        }
+
+        // 3. Diagnostic error if nothing was extracted
+        if (Object.keys(exchangeRates).length === 0) {
+            const status = response?.status() ?? 'unknown';
+            const finalUrl = page.url();
+            const title = document.title?.trim() ?? '';
+            const snippet = (document.body?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+            throw new Error(`OCBC rates empty (status=${status}, url=${finalUrl}, title="${title}", snippet="${snippet}")`);
+        }
+
+        return { bank: "ocbc.id", rates: exchangeRates };
+    } finally {
+        await browser.close();
+    }
 }
 
 function parseNumberSafe(value: unknown): number {
